@@ -9,6 +9,9 @@
 | Clash / Mihomo / ClashX | `https://raw.githubusercontent.com/1992-02-08/0/main/clash.yaml` |
 | v2rayNG / Shadowrocket / NekoBox / sing-box | `https://raw.githubusercontent.com/1992-02-08/0/main/base64.txt` |
 | 纯节点列表（明文 URI） | `https://raw.githubusercontent.com/1992-02-08/0/main/nodes.txt` |
+| 仅 vless（Clash） | `https://raw.githubusercontent.com/1992-02-08/0/main/vless.yaml` |
+| 仅 vless（base64） | `https://raw.githubusercontent.com/1992-02-08/0/main/vless_base64.txt` |
+| 仅 vless（明文 URI） | `https://raw.githubusercontent.com/1992-02-08/0/main/vless.txt` |
 
 > 仓库是公开的，直接复制上面的链接导入即可，无需 token。
 
@@ -57,6 +60,9 @@ python3 merge.py
 | `clash.yaml` | 完整 Clash/Mihomo 配置，仅手动分组 `🚀 节点选择` |
 | `nodes.txt` | 全部节点（不含提示节点）的明文分享链接 |
 | `base64.txt` | `nodes.txt` 的 Base64，通用订阅格式 |
+| `vless.yaml` | 仅 vless 节点的 Clash 配置（同样只有手动分组 `🚀 节点选择`） |
+| `vless_base64.txt` | 仅 vless 的通用 base64 订阅 |
+| `vless.txt` | 仅 vless 的明文分享链接 |
 | `meta.json` | 元信息（节点数、来源统计、更新时间、节点名列表） |
 | `index.html` | 订阅链接与来源统计的展示页 |
 | `merge.py` | 合并脚本 |

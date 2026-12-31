@@ -278,6 +278,24 @@ def main():
     open(os.path.join(ROOT, "base64.txt"), "w", encoding="utf-8", newline="\n").write(
         base64.b64encode(plain.encode("utf-8")).decode() + "\n")
 
+    # ---- 仅 vless 节点的三份产物（明文 / base64 / Clash 配置）----
+    vless_uris = [u for u in uri_lines if u.startswith("vless://")]
+    vless_plain = "\n".join(vless_uris) + ("\n" if vless_uris else "")
+    open(os.path.join(ROOT, "vless.txt"), "w", encoding="utf-8", newline="\n").write(vless_plain)
+    open(os.path.join(ROOT, "vless_base64.txt"), "w", encoding="utf-8", newline="\n").write(
+        base64.b64encode(vless_plain.encode("utf-8")).decode() + "\n")
+    vless_names = [unquote(u.split("#", 1)[1]) for u in vless_uris if "#" in u]
+    vless_proxies = [p for p in proxies_out if p["name"] in set(vless_names) and p.get("type") == "vless"]
+    vless_cfg = dict(out_cfg)
+    vless_cfg["proxies"] = vless_proxies
+    vless_cfg["proxy-groups"] = [{"name": GROUP, "type": "select",
+                                  "proxies": [p["name"] for p in vless_proxies] + ["DIRECT"]}]
+    with open(os.path.join(ROOT, "vless.yaml"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"# 仅 vless 节点 · {len(vless_proxies)} 个 · 仅手动选择策略组\n")
+        yaml.dump(vless_cfg, f, Dumper=Dumper, allow_unicode=True, sort_keys=False,
+                  default_flow_style=False, width=10 ** 6)
+    log(f"  vless 节点: clash {len(vless_proxies)} / uri {len(vless_uris)}")
+
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     meta = {
         "updated": now,
@@ -287,6 +305,8 @@ def main():
         "sources": stats,
         "failed": failed,
         "uris": len(uri_lines),
+        "vless": len(vless_uris),
+        "hysteria2": len(uri_lines) - len(vless_uris),
         "names": names,
     }
     json.dump(meta, open(os.path.join(ROOT, "meta.json"), "w", encoding="utf-8"),
@@ -309,6 +329,10 @@ td,th{{border-bottom:1px solid #262c36;padding:6px 8px;text-align:left;font-size
 <p>Clash / Mihomo：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/clash.yaml</code>
 <p>通用 base64（v2rayNG / Shadowrocket / NekoBox）：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/base64.txt</code>
 <p>纯节点列表：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/nodes.txt</code>
+<h2>仅 vless 节点（{len(vless_proxies)} 个）</h2>
+<p>Clash / Mihomo：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/vless.yaml</code>
+<p>通用 base64：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/vless_base64.txt</code>
+<p>明文列表：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/vless.txt</code>
 <h2>来源统计</h2><table><tr><th>来源</th><th>节点</th><th>URI</th><th>状态</th></tr>
 {rows}
 </table></body></html>
