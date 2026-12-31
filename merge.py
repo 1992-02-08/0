@@ -1,380 +1,324 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""订阅合并器：抓取 -> 解析 -> 去提示词 -> 去重 -> 测速排序 -> 输出"""
-import base64, json, os, re, sys, time, socket, ssl
-import urllib.parse as up
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from blocklist import filter_nodes as _bl_filter_nodes
+"""
+多机场 Clash 订阅合并器
+- 抓取 4 个订阅源（Clash YAML 版本 + 通用 base64 节点列表版本）
+- 合并节点：真实节点全部保留（重复不删除、不去重），仅重名时加 " (2)" 之类后缀
+- 删除提示/信息节点（剩余流量、套餐到期等）
+- 策略组只生成一个手动选择组：🚀 节点选择（全部节点 + DIRECT）
+- 规则合并并统一指向 🚀 节点选择（广告拦截规则 → REJECT）
+- 输出：clash.yaml / nodes.txt / base64.txt / meta.json / index.html
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+
+import yaml
+from urllib.parse import quote, unquote
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-RAW = os.path.join(ROOT, 'raw')
-OUT = os.path.join(ROOT, 'out')
+RAW = os.path.join(ROOT, "raw")
 os.makedirs(RAW, exist_ok=True)
-os.makedirs(OUT, exist_ok=True)
 
-# ---------------- 订阅源 ----------------
 SOURCES = [
-    ("DZT",  "https://api6.nimenshishangdi.cc/dazhutou/1ddd08c00b96f662a1b8cddee019f41e"),
-    ("KNJC", "https://dash.knjc.cfd/api/v1/client/subscribe?token=780d32c6a5fec66192b046685af32c4d"),
-    ("PQJC", "https://dash.pqjc.site/api/v1/pq/61c22bd6d8c7bcc810c1906cf612bfd9"),
-    ("LX",   "https://liangxin.xyz/api/v1/liangxin?OwO=8cc0726e490d8757ac48d86878f1797c"),
+    ("PQJC", "https://dasho.pqjc.site/api/v1/pq/06d6e90af02820a454a704e31a4d97d4"),
+    ("CX", "https://xn--9kqs1lo79d.cc/api/v1/chuixue?token=c69518e8f8e1a1c81ce434e134359778"),
+    ("LX", "https://liangxin.xyz/api/v1/liangxin?OwO=f98d6149f622ec62b657b88ed2f76df7"),
+    ("YFJC", "https://www.yfjc.xyz/api/v1/client/subscribe?token=3c52594235029becc13395c6a136679f"),
 ]
 
-# 需要剔除的提示词/广告关键词
-PROMPT_WORDS = [
-    '剩余流量', '套餐到期', '到期时间', '距离下次重置', '重置剩余', '过期时间',
-    '订阅地址', '订阅链接', '订阅失效', '请重新', '重新复制', '复制导入', '导入失败',
-    '官网', '官方网址', '客服', '群组', '电报', 'telegram', 't.me', 'tg频道',
-    '购买', '续费', '续期', '充值', '机场', '本订阅', '禁止', '节点异常', '无法使用',
-    '更新订阅', '获取订阅', '点击', '访问', '网址', '防失联', '备用', '公告', '通知',
-    '流量：', '流量:', '剩余：', '剩余:', 'Expire', 'Traffic', 'Website', 'Subscribe',
-    '剩余', '流量', '到期', '重置',
-]
-PROMPT_RE = re.compile('|'.join(re.escape(w) for w in PROMPT_WORDS), re.I)
+CLASH_UA = "clash-verge/v1.7.7"
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
-# 全局无意义节点名（整条丢弃，通常是服务端模板占位）
-DROP_IF_MATCH = [
-    '订阅地址失效', '请重新复制导入', '订阅已失效', '订阅失效', '请更新订阅',
-    '节点已过期', '过期请续费', '剩余流量', '套餐到期', '长期有效',
-]
+GROUP = "🚀 节点选择"
+
+# 原订阅里的策略组名 / 机场名 -> 统一指向唯一的手动选择组
+REMAP = {
+    "🚀节点选择": GROUP, "♻️自动选择": GROUP, "🐟漏网之鱼": GROUP,
+    "🎬媒体解锁": GROUP, "🤖AI网站": GROUP,
+    "吹雪云": GROUP, "良心云": GROUP, "一分机场": GROUP,
+    "🛑广告拦截": "REJECT",
+}
+# 各订阅末尾的兜底直连规则，统一挪到最后
+TAIL_RULES = {
+    "DOMAIN-SUFFIX,cn,DIRECT", "DOMAIN-KEYWORD,-cn,DIRECT",
+    "GEOIP,CN,DIRECT", "GEOIP,cn,DIRECT,resolve",
+}
+INFO_WORDS = ("剩余流量", "套餐到期", "到期时间", "过期时间",
+              "距离下次重置", "重置剩余", "流量：", "流量:")
 
 
 def log(*a):
     print(*a, flush=True)
 
 
-def fetch_all():
-    """抓取所有订阅（curl 子进程，带重试与 UA）"""
-    import subprocess
-    # 注意：不能用 clash/v2rayNG 之类 UA，服务端会返回 Clash YAML 配置而非 base64 节点
-    ua = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
-    for tag, url in SOURCES:
-        path = os.path.join(RAW, tag + '.txt')
-        ok = False
-        for attempt in range(3):
-            cmd = ['curl', '-sL', '--http1.1', '-m', '40', '-A', ua,
-                   '-H', 'Accept: */*', '-o', path, '-w', '%{http_code}', url]
-            try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                code = r.stdout.strip()
-            except Exception as e:
-                code = 'ERR:' + str(e)
-            size = os.path.getsize(path) if os.path.exists(path) else 0
-            log(f'  [{tag}] try{attempt+1} http={code} size={size}')
-            if code == '200' and size > 100:
-                ok = True
-                break
-            time.sleep(2)
-        if not ok:
-            log(f'  !! [{tag}] 抓取失败')
-    return
+# ---------------- 抓取 ----------------
+def fetch(url, ua, path, tag, tries=3):
+    for i in range(1, tries + 1):
+        cmd = ["curl", "-sL", "--http1.1", "-m", "40", "-A", ua,
+               "-H", "Accept: */*", "-o", path, "-w", "%{http_code}", url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            code = r.stdout.strip()
+        except Exception as e:
+            code = "ERR:" + str(e)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        log(f"  [{tag}] try{i} http={code} size={size}")
+        if code == "200" and size > 100:
+            return True
+        time.sleep(2)
+    return False
 
 
 def b64d(s):
-    s = s.strip().replace('\n', '').replace('\r', '')
-    s = s.replace('-', '+').replace('_', '/')
-    s += '=' * (-len(s) % 4)
+    s = "".join(s.split())
+    s = s.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
     try:
-        return base64.b64decode(s).decode('utf-8', 'ignore')
+        return base64.b64decode(s).decode("utf-8", "ignore")
     except Exception:
-        return ''
+        return ""
 
 
-def decode_sub(path):
-    """订阅文件 -> 节点行列表；自动识别 base64 / 明文 / Clash-YAML"""
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        body = f.read().strip()
+def read_uris(path):
+    """base64 或明文分享链接 -> [uri, ...]"""
+    if not os.path.exists(path):
+        return []
+    body = open(path, "r", encoding="utf-8", errors="ignore").read().strip()
     if not body:
         return []
-    # Clash / YAML 配置：服务端按 UA 返回的，需要走 clash 解析
-    head = body[:400]
-    if re.search(r'^\s*(mixed-port|port|proxies|proxy-groups|rules)\s*:', head, re.M):
-        return parse_clash_yaml(body)
-    if body.lstrip().startswith(('{', '[')):
-        return parse_clash_json(body)
     txt = b64d(body)
-    if '://' not in txt:
+    if "://" not in txt:
         txt = body
-    return [l.strip() for l in txt.splitlines() if '://' in l]
+    return [l.strip() for l in txt.splitlines() if "://" in l]
 
 
-def _clash_proxy_to_uri(p):
-    """Clash proxy dict -> 分享链接（仅覆盖常见协议）"""
-    t = (p.get('type') or '').lower()
-    name = str(p.get('name', ''))
-    host = str(p.get('server', ''))
-    port = str(p.get('port', ''))
-    frag = '#' + up.quote(name, safe='')
-    q = []
-
-    def add(k, v, default=None):
-        if v is None or v == '' or v == default:
-            return
-        q.append('%s=%s' % (k, up.quote(str(v), safe='')))
-
-    if t == 'vmess':
-        j = {'v': '2', 'ps': name, 'add': host, 'port': port,
-             'id': p.get('uuid', ''), 'aid': str(p.get('alterId', 0)),
-             'scy': p.get('cipher', 'auto'), 'net': p.get('network', 'tcp'),
-             'type': 'none', 'host': p.get('ws-opts', {}).get('headers', {}).get('Host', '')
-             if isinstance(p.get('ws-opts'), dict) else '',
-             'path': p.get('ws-opts', {}).get('path', '')
-             if isinstance(p.get('ws-opts'), dict) else '',
-             'tls': 'tls' if p.get('tls') else '',
-             'sni': p.get('servername', '')}
-        return 'vmess://' + base64.b64encode(
-            json.dumps(j, ensure_ascii=False).encode()).decode()
-
-    if t == 'vless':
-        add('type', p.get('network', 'tcp'), 'tcp')
-        add('encryption', 'none')
-        add('security', 'tls' if p.get('tls') else 'none')
-        add('flow', p.get('flow'))
-        add('sni', p.get('servername'))
-        add('fp', p.get('client-fingerprint'))
-        if p.get('reality-opts'):
-            ro = p['reality-opts']
-            add('pbk', ro.get('public-key'))
-            add('sid', ro.get('short-id'))
-        ws = p.get('ws-opts') or {}
-        if ws:
-            add('host', (ws.get('headers') or {}).get('Host'))
-            add('path', ws.get('path'))
-        return 'vless://%s@%s:%s?%s%s' % (p.get('uuid', ''), host, port, '&'.join(q), frag)
-
-    if t in ('hysteria2', 'hy2'):
-        add('sni', p.get('sni'))
-        add('insecure', '1' if p.get('skip-cert-verify') else '0')
-        obfs = p.get('obfs')
-        if obfs:
-            add('obfs', obfs)
-            add('obfs-password', p.get('obfs-password'))
-        auth = p.get('password') or p.get('auth') or ''
-        return 'hysteria2://%s@%s:%s/?%s%s' % (auth, host, port, '&'.join(q), frag)
-
-    if t == 'trojan':
-        add('sni', p.get('sni'))
-        add('type', p.get('network', 'tcp'), 'tcp')
-        return 'trojan://%s@%s:%s?%s%s' % (p.get('password', ''), host, port, '&'.join(q), frag)
-
-    if t == 'ss':
-        userinfo = base64.b64encode(
-            ('%s:%s' % (p.get('cipher', ''), p.get('password', ''))).encode()).decode()
-        return 'ss://%s@%s:%s%s' % (userinfo, host, port, frag)
-
-    if t == 'anytls':
-        add('sni', p.get('sni'))
-        add('insecure', '1' if p.get('skip-cert-verify') else '0')
-        return 'anytls://%s@%s:%s?%s%s' % (p.get('password', ''), host, port,
-                                           '&'.join(q), frag)
-    return ''
+def uri_name(uri):
+    if "#" in uri:
+        return unquote(uri.split("#", 1)[1]).strip()
+    return ""
 
 
-def parse_clash_yaml(body):
-    out = []
-    try:
-        import yaml
-        data = yaml.safe_load(body)
-        proxies = (data or {}).get('proxies') or []
-    except Exception:
-        import subprocess
-        r = subprocess.run(['yq', '-o=json', '.proxies', '-'],
-                           input=body, capture_output=True, text=True)
-        proxies = json.loads(r.stdout) if r.stdout.strip() not in ('', 'null') else []
-    for p in proxies:
-        if not isinstance(p, dict):
-            continue
-        u = _clash_proxy_to_uri(p)
-        if u:
-            out.append(u)
-    return out
+# ---------------- 规则合并 ----------------
+def split_rule(rule):
+    parts = [x.strip() for x in rule.split(",")]
+    if parts[0].upper() == "MATCH":
+        return [parts[0]], parts[1], []
+    opts = []
+    while len(parts) > 2 and parts[-1] in ("no-resolve", "resolve", "src"):
+        opts.insert(0, parts.pop())
+    return parts[:-1], parts[-1], opts
 
 
-def parse_clash_json(body):
-    try:
-        data = json.loads(body)
-    except Exception:
-        return []
-    out = []
-    for p in (data.get('proxies') or []):
-        u = _clash_proxy_to_uri(p) if isinstance(p, dict) else ''
-        if u:
-            out.append(u)
-    return out
+def merge_rules(configs):
+    rules, seen, tail = [], set(), []
+
+    def add(r):
+        if r not in seen:
+            seen.add(r)
+            rules.append(r)
+
+    for cfg in configs:
+        for raw in cfg.get("rules") or []:
+            head, target, opts = split_rule(raw)
+            if target is None:            # MATCH 统一重写到末尾
+                continue
+            target = REMAP.get(target, target)
+            r = ",".join(head + [target] + opts)
+            if r in TAIL_RULES:
+                if r not in tail:
+                    tail.append(r)
+                continue
+            add(r)
+    for r in tail:
+        add(r)
+    add(f"MATCH,{GROUP}")
+    return rules
 
 
-def clean_tag(tag):
-    """清理节点名：去提示词、去 emoji 残留空格"""
-    t = up.unquote(tag).strip()
-    t = PROMPT_RE.sub('', t)
-    t = re.sub(r'[|｜]{2,}', '|', t)
-    t = re.sub(r'^[|｜\-\s:：,，]+', '', t)
-    t = re.sub(r'[|｜\-\s:：,，]+$', '', t)
-    t = re.sub(r'\(\s*\)|（\s*）', '', t)
-    t = re.sub(r'\s{2,}', ' ', t).strip()
-    return t
+def is_info(name):
+    return any(w in str(name) for w in INFO_WORDS)
 
 
-def drop_node(tag):
-    """整条丢弃：名字完全由提示词构成"""
-    t = up.unquote(tag).strip()
-    return any(d in t for d in DROP_IF_MATCH)
+class Dumper(yaml.SafeDumper):
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
 
 
-def parse_node(line):
-    """返回 dict: proto, key(去重), name, host, port, raw"""
-    if line.startswith('JSON:'):
-        return None
-    proto = line.split('://', 1)[0].lower()
-    rest = line.split('://', 1)[1]
-    name = ''
-    if '#' in rest:
-        rest, name = rest.split('#', 1)
-    if proto == 'vmess':
-        try:
-            j = json.loads(b64d(rest))
-        except Exception:
-            return None
-        host = str(j.get('add', ''))
-        port = str(j.get('port', ''))
-        key = 'vmess|%s|%s|%s|%s|%s|%s' % (j.get('id'), host, port,
-                                           j.get('net'), j.get('path'), j.get('sni') or j.get('host'))
-        return {'proto': proto, 'name': name, 'host': host, 'port': port,
-                'key': key, 'raw': line}
-    # 通用: proto://userinfo@host:port?params
-    q = ''
-    if '?' in rest:
-        rest, q = rest.split('?', 1)
-    host, port = '', ''
-    if '@' in rest:
-        ui, hp = rest.rsplit('@', 1)
-    else:
-        ui, hp = '', rest
-    if hp.startswith('['):
-        m = re.match(r'\[(.*?)\]:(\d+)', hp)
-        if m:
-            host, port = m.group(1), m.group(2)
-    else:
-        m = re.match(r'(.*?):(\d+)$', hp)
-        if m:
-            host, port = m.group(1), m.group(2)
-        else:
-            host = hp
-    # 去重 key：协议+凭据+地址+端口+关键参数（忽略节点名）
-    keys = []
-    for kv in q.split('&'):
-        if not kv:
-            continue
-        k = kv.split('=')[0].lower()
-        if k in ('sni', 'servername', 'host', 'path', 'pbk', 'sid', 'flow',
-                 'type', 'security', 'encryption', 'mport', 'pinSHA256',
-                 'insecure', 'mode', 'headerType', 'serviceName', 'fp'):
-            keys.append(kv)
-    key = '|'.join([proto, ui, host, port] + sorted(keys))
-    return {'proto': proto, 'name': name, 'host': host, 'port': port,
-            'key': key, 'raw': line}
-
-
-def tcp_test(host, port, timeout=3.0):
-    """多轮 TCP 握手取中位数(ms)，失败返回 None"""
-    if not host or not port:
-        return None
-    lats = []
-    for _ in range(3):
-        t0 = time.time()
-        try:
-            with socket.create_connection((host, int(port)), timeout=timeout):
-                lats.append((time.time() - t0) * 1000)
-        except Exception:
-            pass
-        time.sleep(0.05)
-    if not lats:
-        return None
-    lats.sort()
-    return int(lats[len(lats) // 2])
-
-
+# ---------------- 主流程 ----------------
 def main():
-    log('== 1. 抓取订阅 ==')
-    fetch_all()
-
-    log('== 2. 解析与清洗 ==')
-    all_nodes, seen = [], set()
-    stat = {}
-    for tag, _ in SOURCES:
-        p = os.path.join(RAW, tag + '.txt')
-        if not os.path.exists(p):
-            continue
-        lines = decode_sub(p)
-        kept = 0
-        for l in lines:
-            n = parse_node(l)
-            if not n:
-                continue
-            if drop_node(n['name']):
-                continue
-            newname = clean_tag(n['name']) or n['host']
-            if not newname:
-                continue
-            n['name'] = newname
-            n['src'] = tag
-            if n['key'] in seen:
-                continue
-            seen.add(n['key'])
-            all_nodes.append(n)
-            kept += 1
-        stat[tag] = (len(lines), kept)
-        log(f'  {tag}: 原始 {len(lines)} -> 保留 {kept}')
-    log(f'  合计去重后: {len(all_nodes)}')
-
-    log('== 2b. 黑名单过滤 ==')
-    all_nodes = _bl_filter_nodes(all_nodes)
-    log(f'  过滤后: {len(all_nodes)}')
-
-    # 名称冲突加来源后缀
-    from collections import Counter
-    c = Counter(n['name'] for n in all_nodes)
-    for n in all_nodes:
-        if c[n['name']] > 1:
-            n['name'] = f"{n['name']} [{n['src']}]"
-
-    log('== 3. 并发测速(TCP握手延迟) ==')
-    results = []
-    with ThreadPoolExecutor(max_workers=48) as ex:
-        futs = {ex.submit(tcp_test, n['host'], n['port']): n for n in all_nodes}
-        for f in as_completed(futs):
-            n = futs[f]
+    log("== 1. 抓取订阅 ==")
+    data, stats, failed = [], {}, []
+    for tag, url in SOURCES:
+        ypath = os.path.join(RAW, tag + ".yaml")
+        upath = os.path.join(RAW, tag + ".uri")
+        ok_y = fetch(url, CLASH_UA, ypath, tag + ":yaml")
+        ok_u = fetch(url, BROWSER_UA, upath, tag + ":uri")
+        cfg = {}
+        if ok_y:
             try:
-                n['latency'] = f.result()
-            except Exception:
-                n['latency'] = None
-            results.append(n)
-    alive = [n for n in results if n.get('latency') is not None]
-    dead = [n for n in results if n.get('latency') is None]
-    log(f'  可用 {len(alive)} / 不可用 {len(dead)}')
-    alive.sort(key=lambda x: x['latency'])
+                cfg = yaml.safe_load(open(ypath, "r", encoding="utf-8")) or {}
+            except Exception as e:
+                log(f"  !! [{tag}] YAML 解析失败: {e}")
+        if not isinstance(cfg, dict):
+            cfg = {}
+        proxies = cfg.get("proxies") or []
+        uris = read_uris(upath) if ok_u else []
+        stats[tag] = {"proxies": len(proxies), "uris": len(uris)}
+        log(f"  [{tag}] proxies={len(proxies)} uris={len(uris)}")
+        if not proxies:
+            failed.append(tag)
+            continue
+        data.append((tag, cfg, proxies, uris))
 
-    # 输出
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
-    ordered = alive + dead
-    plain = '\n'.join(n['raw'].split('#')[0] + '#' + up.quote(n['name'], safe='') for n in ordered)
+    if not data:
+        raise SystemExit("!! 所有订阅源均抓取失败，保留仓库中上一次的产物不变")
+    total = sum(len(d[2]) for d in data)
+    if total < 20:
+        raise SystemExit(f"!! 仅抓到 {total} 个节点，疑似抓取异常，放弃本次更新")
 
-    with open(os.path.join(OUT, 'nodes.txt'), 'w', encoding='utf-8') as f:
-        f.write(plain + '\n')
-    with open(os.path.join(OUT, 'sub.txt'), 'w', encoding='utf-8') as f:
-        f.write(base64.b64encode(plain.encode('utf-8')).decode() + '\n')
-    with open(os.path.join(OUT, 'nodes_meta.json'), 'w', encoding='utf-8') as f:
-        json.dump({'updated': now, 'total': len(ordered), 'alive': len(alive),
-                   'dead': len(dead),
-                   'nodes': [{'name': n['name'], 'proto': n['proto'], 'src': n['src'],
-                              'host': n['host'], 'port': n['port'],
-                              'latency': n.get('latency')} for n in ordered]},
-                  f, ensure_ascii=False, indent=1)
-    log(f'== 4. 输出完成 -> {OUT} (共 {len(ordered)} 节点) ==')
-    for n in ordered[:15]:
-        log(f"   {n.get('latency')}ms  {n['name']}")
+    log("== 2. 合并节点（全部保留，重复不删除）==")
+    proxies, used, renamed = [], set(), []
+
+    def uniq(name):
+        if name not in used:
+            used.add(name)
+            return name
+        k = 2
+        while f"{name} ({k})" in used:
+            k += 1
+        new = f"{name} ({k})"
+        used.add(new)
+        renamed.append((name, new))
+        return new
+
+    merged, dropped = [], []
+    for tag, cfg, ps, uris in data:
+        for p in ps:
+            p = dict(p)
+            name = str(p.get("name", "")).strip() or str(p.get("server", "node"))
+            if is_info(name):              # 提示/信息节点（剩余流量、套餐到期等）直接删除
+                dropped.append(name)
+                continue
+            p["name"] = uniq(name)
+            merged.append((tag, p))
+    for n in dropped:
+        log(f"  删除提示节点: {n}")
+    for a, b in renamed:
+        log(f"  重名保留: {a} -> {b}")
+    log(f"  删除提示节点 {len(dropped)} 个；保留节点 {len(merged)} 个"
+        f"（重名改名 {len(renamed)} 个，均保留）")
+    ordered = merged
+
+    log("== 3. 合并规则 ==")
+    rules = merge_rules([d[1] for d in data])
+    log(f"  规则数: {len(rules)}")
+
+    log("== 4. 生成产物 ==")
+    proxies_out = [{k: v for k, v in p.items()} for _, p in ordered]
+    names = [p["name"] for p in proxies_out]
+
+    out_cfg = {
+        "mixed-port": 7890,
+        "allow-lan": False,
+        "bind-address": "*",
+        "mode": "rule",
+        "log-level": "info",
+        "external-controller": "127.0.0.1:9090",
+        "unified-delay": True,
+        "tcp-concurrent": True,
+        "ipv6": bool(data[0][1].get("ipv6", False)),
+        "dns": data[0][1].get("dns"),
+        "proxies": proxies_out,
+        "proxy-groups": [{"name": GROUP, "type": "select", "proxies": names + ["DIRECT"]}],
+        "rules": rules,
+    }
+    with open(os.path.join(ROOT, "clash.yaml"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"# 合并订阅 · 来源 {len(data)} 个 · 节点 {len(proxies_out)} 个 · 仅手动选择策略组 · 重复节点不删除 · 已剔除提示节点\n")
+        yaml.dump(out_cfg, f, Dumper=Dumper, allow_unicode=True, sort_keys=False,
+                  default_flow_style=False, width=10 ** 6)
+
+    # 通用订阅（优先用服务端返回的原生分享链接；缺失的来源回退为空）
+    uri_lines, used_uri = [], set()
+
+    def uniq_uri_name(name):
+        if name not in used_uri:
+            used_uri.add(name)
+            return name
+        k = 2
+        while f"{name} ({k})" in used_uri:
+            k += 1
+        new = f"{name} ({k})"
+        used_uri.add(new)
+        log(f"  URI 重名保留: {name} -> {new}")
+        return new
+
+    for tag, cfg, ps, uris in data:
+        if uris:
+            for u in uris:
+                if "#" in u:
+                    base, frag = u.split("#", 1)
+                else:
+                    base, frag = u, ""
+                if frag:
+                    name = unquote(frag).strip() or base.split("://", 1)[1][:32]
+                else:
+                    name = base.split("://", 1)[1][:32]
+                if is_info(name):          # 提示/信息节点不写入
+                    continue
+                uri_lines.append(base + "#" + quote(uniq_uri_name(name), safe=""))
+        else:
+            log(f"  !! [{tag}] 原生 URI 获取失败，base64 订阅将缺少该来源")
+    plain = "\n".join(uri_lines) + ("\n" if uri_lines else "")
+    open(os.path.join(ROOT, "nodes.txt"), "w", encoding="utf-8", newline="\n").write(plain)
+    open(os.path.join(ROOT, "base64.txt"), "w", encoding="utf-8", newline="\n").write(
+        base64.b64encode(plain.encode("utf-8")).decode() + "\n")
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    meta = {
+        "updated": now,
+        "total": len(proxies_out),
+        "group": GROUP,
+        "rules": len(rules),
+        "sources": stats,
+        "failed": failed,
+        "uris": len(uri_lines),
+        "names": names,
+    }
+    json.dump(meta, open(os.path.join(ROOT, "meta.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+
+    rows = "\n".join(
+        f"<tr><td>{t}</td><td>{stats[t]['proxies']}</td><td>{stats[t]['uris']}</td>"
+        f"<td>{'失败' if t in failed else '正常'}</td></tr>" for t, _ in SOURCES)
+    html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>合并订阅</title><style>
+body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:780px;margin:0 auto;padding:24px;background:#0f1115;color:#e6e6e6;line-height:1.7}}
+h1{{font-size:22px}}code{{background:#1b1f27;border-radius:6px;padding:10px 12px;display:block;word-break:break-all;white-space:pre-wrap}}
+a{{color:#5fa8ff}}.m{{color:#8b949e;font-size:13px}}table{{border-collapse:collapse;width:100%}}
+td,th{{border-bottom:1px solid #262c36;padding:6px 8px;text-align:left;font-size:14px}}
+</style></head><body>
+<h1>☁️ 合并订阅</h1>
+<p class="m">更新时间：{now} · 来源 {len(data)} 个 · 节点 {len(proxies_out)} 个 · 策略组仅手动选择 · 重复节点不删除 · 已剔除提示节点</p>
+<h2>订阅链接</h2>
+<p>Clash / Mihomo：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/clash.yaml</code>
+<p>通用 base64（v2rayNG / Shadowrocket / NekoBox）：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/base64.txt</code>
+<p>纯节点列表：</p><code>https://raw.githubusercontent.com/1992-02-08/0/main/nodes.txt</code>
+<h2>来源统计</h2><table><tr><th>来源</th><th>节点</th><th>URI</th><th>状态</th></tr>
+{rows}
+</table></body></html>
+"""
+    open(os.path.join(ROOT, "index.html"), "w", encoding="utf-8", newline="\n").write(html)
+
+    log(f"== 完成: 节点 {len(proxies_out)} / 规则 {len(rules)} / URI {len(uri_lines)} ==")
+    if failed:
+        log(f"!! 失败来源: {failed}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
