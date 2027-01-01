@@ -1,4 +1,4 @@
-# 合并订阅 · 来源 4 个 · 节点 154 个 · 仅手动选择策略组 · 重复节点不删除 · 已剔除提示节点
+# 合并订阅 · 来源 4 个 · 节点 156 个 · 仅手动选择策略组 · 重复节点不删除 · 已剔除提示节点
 mixed-port: 7890
 allow-lan: false
 bind-address: '*'
@@ -1440,7 +1440,35 @@ proxies:
     reality-opts:
       public-key: 4-uuM1A8Uzdq79uLmU69HB4vwlaHMiRujfRWoqGu6B4
       short-id: 75492bc3
-  - name: 🇸🇬新加坡高速05|BGP|CTCU
+  - name: 🇸🇬新加坡高速05|BGP|CTCUCM|0.8x
+    type: vless
+    server: aws-link82.777238.xyz
+    port: 443
+    uuid: f296c8dd-7602-49c8-a15e-e34f76109286
+    udp: true
+    tls: true
+    skip-cert-verify: false
+    flow: xtls-rprx-vision
+    client-fingerprint: safari
+    servername: iosapps.itunes.apple.com
+    reality-opts:
+      public-key: 18N6K8asDsqUx_ELlyJvveXLQbdYzvaPsi6HqvHJfGM
+      short-id: 9b89cfc3
+  - name: 🇸🇬新加坡高速06|BGP|CTCUCM|0.8x
+    type: vless
+    server: aws-link85.777238.xyz
+    port: 443
+    uuid: f296c8dd-7602-49c8-a15e-e34f76109286
+    udp: true
+    tls: true
+    skip-cert-verify: false
+    flow: xtls-rprx-vision
+    client-fingerprint: safari
+    servername: iosapps.itunes.apple.com
+    reality-opts:
+      public-key: 3hCNLFT_1lCpf7VEIXe5wAcNztWckiGqSafaxfE0fRc
+      short-id: 054deddb
+  - name: 🇸🇬新加坡高速01|BGP|CTCU
     type: vless
     server: cfyes.7770008.xyz
     port: 443
@@ -1456,7 +1484,7 @@ proxies:
       path: /liangxin/sg1
       headers:
         Host: lxy-sg1.7770008.xyz
-  - name: 🇸🇬新加坡高速06|BGP|CTCU
+  - name: 🇸🇬新加坡高速02|BGP|CTCU
     type: vless
     server: cfyes.7770008.xyz
     port: 443
@@ -2335,8 +2363,10 @@ proxy-groups:
       - 🇸🇬新加坡高速02|BGP|CTCUCM
       - 🇸🇬新加坡高速03|BGP|CTCUCM
       - 🇸🇬新加坡高速04|BGP|CTCUCM
-      - 🇸🇬新加坡高速05|BGP|CTCU
-      - 🇸🇬新加坡高速06|BGP|CTCU
+      - 🇸🇬新加坡高速05|BGP|CTCUCM|0.8x
+      - 🇸🇬新加坡高速06|BGP|CTCUCM|0.8x
+      - 🇸🇬新加坡高速01|BGP|CTCU
+      - 🇸🇬新加坡高速02|BGP|CTCU
       - 🇯🇵日本高速01|BGP|CTCUCM
       - 🇯🇵日本高速02|BGP|CTCUCM
       - 🇯🇵日本高速03|BGP|CTCUCM

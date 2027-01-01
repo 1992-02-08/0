@@ -1,6 +1,6 @@
 {
- "updated": "2026-12-31 22:56:20",
- "total": 154,
+ "updated": "2027-01-01 22:04:34",
+ "total": 156,
  "group": "🚀 节点选择",
  "rules": 9223,
  "sources": {
@@ -13,8 +13,8 @@
    "uris": 26
   },
   "LX": {
-   "proxies": 21,
-   "uris": 21
+   "proxies": 23,
+   "uris": 23
   },
   "YFJC": {
    "proxies": 47,
@@ -22,8 +22,8 @@
   }
  },
  "failed": [],
- "uris": 154,
- "vless": 129,
+ "uris": 156,
+ "vless": 131,
  "hysteria2": 25,
  "names": [
   "🇸🇬AWS新加坡01 | 电信移动联通推荐",
@@ -124,8 +124,10 @@
   "🇸🇬新加坡高速02|BGP|CTCUCM",
   "🇸🇬新加坡高速03|BGP|CTCUCM",
   "🇸🇬新加坡高速04|BGP|CTCUCM",
-  "🇸🇬新加坡高速05|BGP|CTCU",
-  "🇸🇬新加坡高速06|BGP|CTCU",
+  "🇸🇬新加坡高速05|BGP|CTCUCM|0.8x",
+  "🇸🇬新加坡高速06|BGP|CTCUCM|0.8x",
+  "🇸🇬新加坡高速01|BGP|CTCU",
+  "🇸🇬新加坡高速02|BGP|CTCU",
   "🇯🇵日本高速01|BGP|CTCUCM",
   "🇯🇵日本高速02|BGP|CTCUCM",
   "🇯🇵日本高速03|BGP|CTCUCM",
